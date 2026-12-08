@@ -2463,8 +2463,7 @@ class DataFrame:
           overwrite_where: SQL predicate selecting rows to replace. Required only
             for ``mode="insert_overwrite"``.
           table_id: Table identifier within a Lance Namespace, e.g.
-            ``["catalog", "schema", "table"]``. Namespace targets do not
-            support ``mode="merge"`` through this Daft facade.
+            ``["catalog", "schema", "table"]``.
           namespace_impl: Lance Namespace implementation, such as ``"dir"`` or
             ``"rest"``.
           namespace_properties: Properties for connecting to the namespace.
@@ -2561,16 +2560,17 @@ class DataFrame:
                 **kwargs,
             )
 
-        if table_id is not None or namespace_impl is not None or namespace_properties is not None:
-            raise ValueError(
-                'DataFrame.write_lance(mode="merge") does not support Lance Namespace targets. '
-                "Use daft_lance.merge_columns_df directly for Namespace tables."
-            )
-        if uri is None:
-            raise ValueError('DataFrame.write_lance(mode="merge") requires a URI target.')
         if overwrite_where is not None:
             raise ValueError('overwrite_where is only supported with mode="insert_overwrite".')
-        assert uri_str is not None
+
+        from daft_lance.namespace import validate_uri_or_namespace
+
+        validate_uri_or_namespace(uri, namespace_impl, table_id, namespace_properties)
+        namespace_kwargs = {
+            "table_id": table_id,
+            "namespace_impl": namespace_impl,
+            "namespace_properties": namespace_properties,
+        }
 
         # Merge mode is not a native daft-lance write mode, so Daft decides between
         # create/append/column-merge here and delegates the actual work to daft-lance.
@@ -2582,18 +2582,33 @@ class DataFrame:
             ) from e
 
         io_config = _context.get_context().daft_planning_config.default_io_config if io_config is None else io_config
-        storage_options = io_config_to_storage_options(io_config, uri_str)
+        storage_options = None
 
         # Attempt to load dataset; if not exists, behave like create
-        try:
-            lance_ds = lance.dataset(uri, storage_options=storage_options)
-        except (ValueError, FileNotFoundError, OSError):
-            lance_ds = None
+        lance_ds = None
+        if namespace_impl is not None:
+            from daft_lance.utils import construct_lance_dataset_handle
+            from lance_namespace.errors import TableNotFoundError
+
+            try:
+                lance_ds = construct_lance_dataset_handle(uri, io_config=io_config, **namespace_kwargs).dataset
+            except TableNotFoundError:
+                # Authentication and service failures must not become create attempts.
+                pass
+        else:
+            assert uri_str is not None
+            storage_options = io_config_to_storage_options(io_config, uri_str)
+            try:
+                lance_ds = lance.dataset(uri, storage_options=storage_options)
+            except (ValueError, FileNotFoundError, OSError):
+                pass
 
         sanitized_kwargs = {k: v for k, v in kwargs.items() if k not in ("left_on", "right_on")}
 
         if lance_ds is None:
-            return _write_lance(self, uri, mode="create", io_config=io_config, schema=schema, **sanitized_kwargs)
+            return _write_lance(
+                self, uri, mode="create", io_config=io_config, schema=schema, **namespace_kwargs, **sanitized_kwargs
+            )
 
         # Dataset exists: detect schema evolution by checking new columns in incoming DF
         existing_fields: set[str] = set()
@@ -2615,7 +2630,9 @@ class DataFrame:
 
         if len(new_cols) == 0:
             # Pure append: no schema evolution.
-            return _write_lance(self, uri, mode="append", io_config=io_config, schema=schema, **sanitized_kwargs)
+            return _write_lance(
+                self, uri, mode="append", io_config=io_config, schema=schema, **namespace_kwargs, **sanitized_kwargs
+            )
 
         # Schema evolution: route to per-fragment merge keyed by provided business key or default '_rowaddr'
         join_left = left_on or "_rowaddr"
@@ -2634,10 +2651,17 @@ class DataFrame:
                 f"DataFrame must contain join key column '{join_right}' for per-fragment merge in mode='merge'." + hint
             )
 
-        _merge_columns_df(self, uri, io_config, left_on=join_left, right_on=join_right)
+        dataset = _merge_columns_df(
+            self,
+            uri,
+            io_config,
+            left_on=join_left,
+            right_on=join_right,
+            storage_options=storage_options,
+            **namespace_kwargs,
+        )
 
         # Build and return stats DataFrame similar to sink.finalize
-        dataset = lance.dataset(uri, storage_options=storage_options)
         stats = dataset.stats.dataset_stats()
         from daft.dependencies import pa as _pa
         from daft.recordbatch import MicroPartition

@@ -98,16 +98,57 @@ def test_lancedb_insert_overwrite(lance_dataset_path):
     assert sorted(zip(lance_result["day"], lance_result["id"])) == [("d1", 1), ("d2", 20), ("d2", 30)]
 
 
-def test_lancedb_merge_rejects_namespace_target(tmp_path):
+def test_lancedb_namespace_merge_create_and_append(tmp_path):
+    namespace = {
+        "namespace_impl": "dir",
+        "namespace_properties": {"root": str(tmp_path)},
+        "table_id": ["orders"],
+    }
+    with pytest.warns(DeprecationWarning, match=r"removed in v0\.9\.0"):
+        created = daft.from_pydict({"id": [1, 2]}).write_lance(mode="merge", **namespace)
+    with pytest.warns(DeprecationWarning, match=r"removed in v0\.9\.0"):
+        appended = daft.from_pydict({"id": [3]}).write_lance(mode="merge", **namespace)
+
+    assert created.to_pydict()["version"] == [1]
+    assert appended.to_pydict()["version"] == [2]
+    assert daft.read_lance(**namespace).sort("id").to_pydict() == {"id": [1, 2, 3]}
+
+
+def test_lancedb_namespace_merge_rejects_uri_target(tmp_path):
     with (
         pytest.warns(DeprecationWarning, match=r"removed in v0\.9\.0"),
-        pytest.raises(ValueError, match="does not support Lance Namespace"),
+        pytest.raises(ValueError, match="Cannot provide both 'uri' and namespace parameters"),
     ):
         daft.from_pydict({"id": [1]}).write_lance(
+            str(tmp_path / "uri.lance"),
             mode="merge",
             namespace_impl="dir",
             namespace_properties={"root": str(tmp_path)},
             table_id=["orders"],
+        )
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, OSError, ValueError])
+def test_lancedb_namespace_merge_preserves_service_errors(tmp_path, monkeypatch, error_type):
+    from daft_lance.namespace import get_or_create_namespace
+
+    properties = {"root": str(tmp_path)}
+    client = get_or_create_namespace("dir", properties)
+
+    def unavailable(*args, **kwargs):
+        raise error_type("namespace unavailable")
+
+    def unexpected_create(*args, **kwargs):
+        pytest.fail("Namespace errors must not trigger table creation")
+
+    monkeypatch.setattr(client, "describe_table", unavailable)
+    monkeypatch.setattr(client, "declare_table", unexpected_create)
+    with (
+        pytest.warns(DeprecationWarning, match=r"removed in v0\.9\.0"),
+        pytest.raises(error_type, match="namespace unavailable"),
+    ):
+        daft.from_pydict({"id": [1]}).write_lance(
+            mode="merge", namespace_impl="dir", namespace_properties=properties, table_id=["orders"]
         )
 
 

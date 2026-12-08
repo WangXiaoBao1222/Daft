@@ -7,13 +7,18 @@ import daft
 from daft.dependencies import pa
 
 
-@pytest.fixture(scope="function")
-def lance_dataset_path(tmp_path_factory):
-    tmp_dir = tmp_path_factory.mktemp("lance_merge_evolution")
-    yield str(tmp_dir)
+@pytest.fixture(params=["uri", "namespace"])
+def lance_target(tmp_path, request):
+    if request.param == "uri":
+        return {"uri": str(tmp_path / "table.lance")}
+    return {
+        "namespace_impl": "dir",
+        "namespace_properties": {"root": str(tmp_path)},
+        "table_id": ["merge_evolution"],
+    }
 
 
-def test_merge_evolution_rowaddr(lance_dataset_path):
+def test_merge_evolution_rowaddr(lance_target):
     # Dataset with two fragments
     data1 = {
         "vector": [[1.1, 1.2], [0.2, 1.8]],
@@ -28,12 +33,12 @@ def test_merge_evolution_rowaddr(lance_dataset_path):
 
     df1 = daft.from_pydict(data1)
     df2 = daft.from_pydict(data2)
-    df1.write_lance(lance_dataset_path, mode="create")
-    df2.write_lance(lance_dataset_path, mode="append")
+    df1.write_lance(**lance_target, mode="create")
+    df2.write_lance(**lance_target, mode="append")
 
     # Read with _rowaddr and fragment_id enabled
     df_loaded = daft.read_lance(
-        lance_dataset_path, default_scan_options={"with_row_address": True}, include_fragment_id=True
+        **lance_target, default_scan_options={"with_row_address": True}, include_fragment_id=True
     )
     assert "fragment_id" in df_loaded.column_names
     pa_schema = df_loaded.schema().to_pyarrow_schema()
@@ -48,10 +53,11 @@ def test_merge_evolution_rowaddr(lance_dataset_path):
 
     # Merge mode column evolution by _rowaddr
     with pytest.warns(DeprecationWarning, match=r"removed in v0\.9\.0"):
-        df_subset.write_lance(lance_dataset_path, mode="merge")
+        result = df_subset.write_lance(**lance_target, mode="merge")
+    assert result.to_pydict()["version"] == [3]
 
     # New column exists with correct values; row count unchanged
-    df_after = daft.read_lance(lance_dataset_path)
+    df_after = daft.read_lance(**lance_target)
     assert "double_lat" in df_after.column_names
 
     out = df_after.select("lat", "double_lat").to_pydict()
@@ -64,7 +70,7 @@ def test_merge_evolution_rowaddr(lance_dataset_path):
     assert df_after.count_rows() == df_loaded.count_rows()
 
 
-def test_merge_evolution_business_key(lance_dataset_path):
+def test_merge_evolution_business_key(lance_target):
     # Dataset with stable business key frame_key
     data1 = {
         "frame_key": [1, 2],
@@ -81,11 +87,11 @@ def test_merge_evolution_business_key(lance_dataset_path):
 
     df1 = daft.from_pydict(data1)
     df2 = daft.from_pydict(data2)
-    df1.write_lance(lance_dataset_path, mode="create")
-    df2.write_lance(lance_dataset_path, mode="append")
+    df1.write_lance(**lance_target, mode="create")
+    df2.write_lance(**lance_target, mode="append")
 
     df_loaded = daft.read_lance(
-        lance_dataset_path, default_scan_options={"with_row_address": True}, include_fragment_id=True
+        **lance_target, default_scan_options={"with_row_address": True}, include_fragment_id=True
     )
     assert "fragment_id" in df_loaded.column_names
     schema = df_loaded.schema().to_pyarrow_schema()
@@ -100,9 +106,10 @@ def test_merge_evolution_business_key(lance_dataset_path):
 
     # Merge by business key
     with pytest.warns(DeprecationWarning, match=r"removed in v0\.9\.0"):
-        df_subset.write_lance(lance_dataset_path, mode="merge", left_on="frame_key", right_on="frame_key")
+        result = df_subset.write_lance(**lance_target, mode="merge", left_on="frame_key", right_on="frame_key")
+    assert result.to_pydict()["version"] == [3]
 
-    df_after = daft.read_lance(lance_dataset_path)
+    df_after = daft.read_lance(**lance_target)
     assert "double_frame_key" in df_after.column_names
 
     out = df_after.select("frame_key", "double_frame_key").to_pydict()
@@ -115,14 +122,14 @@ def test_merge_evolution_business_key(lance_dataset_path):
     assert df_after.count_rows() == df_loaded.count_rows()
 
 
-def test_merge_columns_df_rowaddr(lance_dataset_path):
+def test_merge_columns_df_rowaddr(lance_target):
     # DF-driven per-fragment merging (merge_columns_df)
     base = {"vector": [[1.0, 1.1], [2.0, 2.1]], "lat": [11.0, 22.0], "long": [1.0, 2.0]}
     df1 = daft.from_pydict(base)
-    df1.write_lance(lance_dataset_path, mode="create")
+    df1.write_lance(**lance_target, mode="create")
 
     df_loaded = daft.read_lance(
-        lance_dataset_path, default_scan_options={"with_row_address": True}, include_fragment_id=True
+        **lance_target, default_scan_options={"with_row_address": True}, include_fragment_id=True
     )
     df_subset = (
         df_loaded.select("lat", "fragment_id", "_rowaddr")
@@ -132,12 +139,12 @@ def test_merge_columns_df_rowaddr(lance_dataset_path):
 
     merge_columns_df(
         df_subset,
-        lance_dataset_path,
+        **lance_target,
         read_columns=["_rowaddr", "double_lat"],
         batch_size=1024,
     )
 
-    df_after = daft.read_lance(lance_dataset_path)
+    df_after = daft.read_lance(**lance_target)
     out = df_after.select("lat", "double_lat").to_pydict()
     for a, b in zip(out["lat"], out["double_lat"]):
         assert pytest.approx(a * 2, rel=1e-6) == b

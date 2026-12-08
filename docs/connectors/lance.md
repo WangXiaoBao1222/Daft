@@ -187,6 +187,13 @@ orders = daft.read_lance(**namespace)
 
 URI and Namespace targets are mutually exclusive.
 
+The deprecated `write_lance(mode="merge")` also accepts Namespace targets with
+the same create, append, and column-merge behavior as URI targets. Namespace
+configuration is preserved when opening the dataset and passed to `daft-lance`
+for writes and column merges. Credential refresh remains the responsibility of
+the Lance SDK. The deprecation schedule below is unchanged; prefer explicit
+operations for new code.
+
 ### Migrating from `mode="merge"`
 
 `DataFrame.write_lance(mode="merge")` is deprecated in v0.8.0 and will be
